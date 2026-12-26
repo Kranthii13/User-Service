@@ -169,8 +169,9 @@ def login_user_endpoint(
         device_fingerprint = request_data.device_fingerprint or req.headers.get("x-device-fingerprint")
         device_name = request_data.device_name or parse_device_name(req.headers.get("user-agent"))
 
-        # First-Time Device Verification Check
-        if device_fingerprint:
+        # First-Time Device Verification Check (set REQUIRE_DEVICE_OTP=false to disable)
+        require_device_otp = os.getenv("REQUIRE_DEVICE_OTP", "true").strip().lower() in ("1", "true", "yes", "on")
+        if require_device_otp and device_fingerprint:
             trusted_dev = db.query(UserTrustedDeviceTable).filter(
                 UserTrustedDeviceTable.user_id == user.id,
                 UserTrustedDeviceTable.device_fingerprint == device_fingerprint
@@ -1039,6 +1040,17 @@ def get_all_users_endpoint(
 ):
     # Only authenticated users can access, returning user records securely
     return service.get_all_users()
+
+# --- READ (CURRENT USER - PROTECTED) ---
+@router.get("/me", response_model=UserResponse)
+def get_current_user_endpoint(
+    current_user_id: uuid.UUID = Depends(get_current_user_id),
+    service: UserService = Depends(get_user_service)
+):
+    user = service.get_user_by_id(current_user_id)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return user
 
 # --- READ (ONE - PROTECTED) ---
 @router.get("/{user_id}", response_model=UserResponse)

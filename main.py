@@ -1,5 +1,7 @@
 from fastapi import FastAPI
-from infrastructure.database import create_db_and_tables
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from infrastructure.database import create_db_and_tables, engine
 from api import user_routes, capabilities as caps_module
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -13,7 +15,7 @@ app.state.service_key = "users"
 import os
 
 # Enable CORS
-allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "https://life-flow-fe-cyan.vercel.app,http://localhost:5173,http://localhost:5174,http://localhost:3000,http://127.0.0.1:5173,http://192.168.0.10:5173")
+allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "https://life-flow-fe-cyan.vercel.app,https://focusflow-peach-ten.vercel.app,http://localhost:5173,http://localhost:5174,http://localhost:3000,http://127.0.0.1:5173,http://192.168.0.10:5173")
 origins = [origin.strip() for origin in allowed_origins_env.split(",") if origin.strip()]
 
 app.add_middleware(
@@ -32,6 +34,15 @@ def on_startup():
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     return {"status": "healthy"}
+
+@app.api_route("/ready", methods=["GET", "HEAD"])
+def ready():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status": "ready"}
+    except Exception:
+        return JSONResponse({"status": "unready"}, status_code=503)
 
 # Mount router at root (for Gateway proxied requests: /login, /, /refresh, /logout)
 app.include_router(user_routes.router)
