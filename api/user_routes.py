@@ -1,7 +1,10 @@
 import os
+import json
+import time
 import logging
 import uuid
 import secrets
+from urllib import request as url_request, parse as url_parse, error as url_error
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Cookie, Request, Header
@@ -10,7 +13,8 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, asc
 
-from application.services import UserService, hash_password
+from application.services import UserService, hash_password, verify_password
+from domain.user import User, UserProfile
 from dependencies import get_user_service
 from api.auth_guard import get_current_user_id
 from infrastructure.auth import (
@@ -68,6 +72,14 @@ class UserLoginRequest(BaseModel):
     password: str
     device_fingerprint: Optional[str] = None
     device_name: Optional[str] = None
+
+class GoogleAuthRequest(BaseModel):
+    credential: str
+    device_name: Optional[str] = None
+
+class ChangePasswordRequest(BaseModel):
+    current_password: Optional[str] = None
+    new_password: str
 
 class DeviceOTPVerifyRequest(BaseModel):
     email: EmailStr
@@ -283,6 +295,156 @@ def login_user_endpoint(
     except ValueError as e:
         logger.warning(f"AUDIT: EVENT=LOGIN_FAILURE EMAIL={request_data.email} REASON='{str(e)}'")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
+
+
+def _verify_google_id_token(id_token: str) -> dict:
+    allowed_ids_raw = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    if not allowed_ids_raw:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google login is not configured on the server."
+        )
+    allowed_ids = [cid.strip() for cid in allowed_ids_raw.split(",") if cid.strip()]
+
+    query = url_parse.urlencode({"id_token": id_token})
+    url = f"https://oauth2.googleapis.com/tokeninfo?{query}"
+    try:
+        with url_request.urlopen(url, timeout=8) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except url_error.HTTPError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Google token.")
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not verify Google token right now.")
+
+    aud = str(payload.get("aud", "")).strip()
+    if aud not in allowed_ids:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Google token audience mismatch.")
+
+    iss = str(payload.get("iss", "")).strip()
+    if iss not in ("https://accounts.google.com", "accounts.google.com"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Google token issuer.")
+
+    email_verified = str(payload.get("email_verified", "")).lower() == "true"
+    email = str(payload.get("email", "")).strip().lower()
+    if not email or not email_verified:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Google email must be verified.")
+
+    try:
+        exp = int(payload.get("exp", 0))
+    except (TypeError, ValueError):
+        exp = 0
+    if exp <= int(time.time()):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Google token has expired.")
+
+    return payload
+
+
+@router.post("/auth/google", response_model=LoginResponse, status_code=status.HTTP_200_OK)
+def google_login_endpoint(
+    request_data: GoogleAuthRequest,
+    req: Request,
+    response: Response,
+    service: UserService = Depends(get_user_service),
+    db: Session = Depends(get_db)
+):
+    claims = _verify_google_id_token(request_data.credential)
+    email = str(claims["email"]).strip().lower()
+    picture = str(claims.get("picture") or "").strip() or None
+    device_name = request_data.device_name or parse_device_name(req.headers.get("user-agent"))
+
+    user = service._repository.get_by_email(email)
+    created_via_google = False
+    if not user:
+        created_via_google = True
+        full_name = str(claims.get("name", "")).strip()
+        parts = full_name.split(" ", 1) if full_name else []
+        first_name = str(claims.get("given_name") or (parts[0] if parts else email.split("@")[0])).strip() or "User"
+        last_name = str(claims.get("family_name") or (parts[1] if len(parts) > 1 else "")).strip()
+        unusable_secret = secrets.token_urlsafe(32)
+        user = User(
+            email=email,
+            hashed_password=hash_password(unusable_secret),
+            first_name=first_name,
+            last_name=last_name,
+            profile=UserProfile(bio=None, avatar_url=picture),
+        )
+        service._repository.add(user)
+        logger.info(f"AUDIT: EVENT=GOOGLE_REGISTER USER_ID={user.id} EMAIL={email}")
+
+    # Store linked Google account metadata in profiles.navigation_preferences (no migration needed).
+    # Keep any existing custom app avatar intact; only backfill Google picture when avatar_url is empty.
+    prof = db.query(ProfileTable).filter(ProfileTable.user_id == user.id).first()
+    if prof:
+        nav_prefs = dict(prof.navigation_preferences) if isinstance(prof.navigation_preferences, dict) else {}
+        if created_via_google and "has_password" not in nav_prefs:
+            nav_prefs["has_password"] = False
+        nav_prefs["google_account"] = {
+            "sub": str(claims.get("sub") or ""),
+            "email": email,
+            "name": str(claims.get("name") or f"{user.first_name} {user.last_name}".strip()).strip(),
+            "picture": picture,
+            "email_verified": True,
+            "connected_at": datetime.now(timezone.utc).isoformat(),
+        }
+        prof.navigation_preferences = nav_prefs
+        if picture and not prof.avatar_url:
+            prof.avatar_url = picture
+        db.commit()
+        user = service._repository.get_by_id(user.id) or user
+
+    active_sessions = db.query(RefreshTokenTable).filter(
+        RefreshTokenTable.user_id == user.id,
+        RefreshTokenTable.revoked == False,
+        RefreshTokenTable.expires_at > datetime.utcnow()
+    ).order_by(asc(RefreshTokenTable.last_used)).all()
+
+    if len(active_sessions) >= 5:
+        active_sessions[0].revoked = True
+        db.commit()
+
+    session_id = uuid.uuid4()
+    access_token = create_access_token(data={
+        "sub": str(user.id),
+        "email": user.email,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "sid": str(session_id)
+    })
+    token_id_str, secret_token, combined_cookie = generate_split_refresh_token()
+    hashed_argon2 = hash_refresh_token(secret_token)
+    expires_at = datetime.utcnow() + timedelta(days=7)
+    ip_address = req.client.host if req.client else "127.0.0.1"
+
+    db_token = RefreshTokenTable(
+        token_id=uuid.UUID(token_id_str),
+        session_id=session_id,
+        user_id=user.id,
+        token_hash=hashed_argon2,
+        family=str(uuid.uuid4()),
+        device_name=device_name,
+        ip_address=ip_address,
+        expires_at=expires_at,
+        revoked=False
+    )
+    db.add(db_token)
+    db.commit()
+
+    logger.info(f"AUDIT: EVENT=GOOGLE_LOGIN_SUCCESS USER_ID={user.id} SESSION_ID={session_id} IP={ip_address} DEVICE='{device_name}'")
+
+    response.set_cookie(
+        key="refresh_token",
+        value=combined_cookie,
+        httponly=True,
+        samesite="lax",
+        max_age=7 * 24 * 60 * 60,
+        secure=os.getenv("ENVIRONMENT", "production").lower() == "production"
+    )
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": user
+    }
 
 
 @router.post("/login/verify-device-otp", response_model=LoginResponse, status_code=status.HTTP_200_OK)
@@ -1089,6 +1251,40 @@ def update_user_endpoint(
     if not updated_user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     return updated_user
+
+# --- CHANGE PASSWORD (PROTECTED) ---
+@router.post("/me/password", status_code=status.HTTP_200_OK)
+def change_password_endpoint(
+    request_data: ChangePasswordRequest,
+    current_user_id: uuid.UUID = Depends(get_current_user_id),
+    db: Session = Depends(get_db)
+):
+    new_pw = (request_data.new_password or "").strip()
+    if len(new_pw) < 6:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="New password must be at least 6 characters.")
+
+    db_user = db.query(UserTable).filter(UserTable.id == current_user_id).first()
+    if not db_user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    prof = db.query(ProfileTable).filter(ProfileTable.user_id == current_user_id).first()
+    nav_prefs = dict(prof.navigation_preferences) if (prof and isinstance(prof.navigation_preferences, dict)) else {}
+    has_password = nav_prefs.get("has_password", True)
+
+    if has_password:
+        if not request_data.current_password:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is required.")
+        if not verify_password(request_data.current_password, db_user.hashed_password):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect.")
+
+    db_user.hashed_password = hash_password(new_pw)
+    if prof:
+        nav_prefs["has_password"] = True
+        prof.navigation_preferences = nav_prefs
+
+    db.commit()
+    logger.info(f"AUDIT: EVENT=PASSWORD_CHANGED USER_ID={current_user_id}")
+    return {"message": "Password updated successfully.", "has_password": True}
 
 # --- DELETE (PROTECTED & AUTHORIZED) ---
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
