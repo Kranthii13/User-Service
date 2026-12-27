@@ -181,8 +181,8 @@ def login_user_endpoint(
         device_fingerprint = request_data.device_fingerprint or req.headers.get("x-device-fingerprint")
         device_name = request_data.device_name or parse_device_name(req.headers.get("user-agent"))
 
-        # First-Time Device Verification Check (set REQUIRE_DEVICE_OTP=false to disable)
-        require_device_otp = os.getenv("REQUIRE_DEVICE_OTP", "true").strip().lower() in ("1", "true", "yes", "on")
+        # First-Time Device Verification Check (set REQUIRE_DEVICE_OTP=true to enable)
+        require_device_otp = os.getenv("REQUIRE_DEVICE_OTP", "false").strip().lower() in ("1", "true", "yes", "on")
         if require_device_otp and device_fingerprint:
             trusted_dev = db.query(UserTrustedDeviceTable).filter(
                 UserTrustedDeviceTable.user_id == user.id,
@@ -600,6 +600,13 @@ def request_login_otp_endpoint(
     service: UserService = Depends(get_user_service),
     db: Session = Depends(get_db)
 ):
+    allow_email_otp_login = os.getenv("ALLOW_EMAIL_OTP_LOGIN", "false").strip().lower() in ("1", "true", "yes", "on")
+    if not allow_email_otp_login:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email OTP login is currently disabled. Please sign in with your password."
+        )
+
     user = service.get_user_by_email(request_data.email)
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No account found with this email. Please register first.")
@@ -655,6 +662,13 @@ def verify_login_otp_endpoint(
     service: UserService = Depends(get_user_service),
     db: Session = Depends(get_db)
 ):
+    allow_email_otp_login = os.getenv("ALLOW_EMAIL_OTP_LOGIN", "false").strip().lower() in ("1", "true", "yes", "on")
+    if not allow_email_otp_login:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email OTP login is currently disabled. Please sign in with your password."
+        )
+
     user = service.get_user_by_email(request_data.email)
     if not user:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request.")
