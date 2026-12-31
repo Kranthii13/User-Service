@@ -18,7 +18,10 @@ REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
 ISSUER = os.getenv("JWT_ISSUER", "lifeflow-auth")
 AUDIENCE = os.getenv("JWT_AUDIENCE", "lifeflow-app")
 
-ph = PasswordHasher()
+# Refresh tokens are already high-entropy random secrets, so a lean Argon2id profile
+# avoids 64 MB/request memory spikes on small instances while remaining fully compatible
+# with verifying existing hashes.
+ph = PasswordHasher(time_cost=1, memory_cost=8192, parallelism=1)
 
 # Key store mapping key IDs (kid) to secrets for key rotation support
 KEY_STORE = {

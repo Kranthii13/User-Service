@@ -245,7 +245,6 @@ def login_user_endpoint(
         if len(active_sessions) >= 5:
             oldest_session = active_sessions[0]
             oldest_session.revoked = True
-            db.commit()
 
         session_id = uuid.uuid4()
         access_token = create_access_token(data={
