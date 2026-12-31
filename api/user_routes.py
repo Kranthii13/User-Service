@@ -288,6 +288,7 @@ def login_user_endpoint(
 
         return {
             "access_token": access_token,
+            "refresh_token": combined_cookie,
             "token_type": "bearer",
             "user": user
         }
@@ -972,14 +973,17 @@ def resend_registration_otp_endpoint(
 
 class RefreshResponse(BaseModel):
     access_token: str
+    refresh_token: Optional[str] = None
     token_type: str
 
 @router.post("/refresh", response_model=RefreshResponse, status_code=status.HTTP_200_OK)
 def refresh_token_endpoint(
+    req: Request,
     response: Response,
-    refresh_token: str = Cookie(None),
+    refresh_token: Optional[str] = Cookie(None),
     db: Session = Depends(get_db)
 ):
+    refresh_token = refresh_token or req.headers.get("x-refresh-token")
     if not refresh_token or "." not in refresh_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token missing or malformed")
 
@@ -1076,6 +1080,7 @@ def refresh_token_endpoint(
 
     return {
         "access_token": new_access_token,
+        "refresh_token": new_combined,
         "token_type": "bearer"
     }
 
