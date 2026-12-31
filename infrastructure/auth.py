@@ -10,7 +10,11 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-SECRET_KEY = os.getenv("SECRET_KEY", "c0e8d1763d101d551d574375f2598fd8f0381a3023b37b1ebf61a043a5ec6a29")
+_INSECURE_DEFAULT_SECRET = "c0e8d1763d101d551d574375f2598fd8f0381a3023b37b1ebf61a043a5ec6a29"
+_ENV = os.getenv("ENVIRONMENT", "development").strip().lower()
+SECRET_KEY = os.getenv("SECRET_KEY", "" if _ENV == "production" else _INSECURE_DEFAULT_SECRET).strip()
+if _ENV == "production" and (not SECRET_KEY or SECRET_KEY == _INSECURE_DEFAULT_SECRET):
+    raise RuntimeError("SECRET_KEY must be set to a unique random value in production.")
 KID = os.getenv("JWT_KID", "v1")
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))

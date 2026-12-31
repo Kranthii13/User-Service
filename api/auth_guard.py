@@ -15,8 +15,14 @@ from jose import jwt
 from dotenv import load_dotenv
 load_dotenv()
 
-SECRET_KEY = os.getenv("SECRET_KEY", "c0e8d1763d101d551d574375f2598fd8f0381a3023b37b1ebf61a043a5ec6a29")
-INTERNAL_SECRET = os.getenv("INTERNAL_SECRET", SECRET_KEY)
+_INSECURE_DEFAULT_SECRET = "c0e8d1763d101d551d574375f2598fd8f0381a3023b37b1ebf61a043a5ec6a29"
+_ENV = os.getenv("ENVIRONMENT", "development").strip().lower()
+SECRET_KEY = os.getenv("SECRET_KEY", "" if _ENV == "production" else _INSECURE_DEFAULT_SECRET).strip()
+if _ENV == "production" and (not SECRET_KEY or SECRET_KEY == _INSECURE_DEFAULT_SECRET):
+    raise RuntimeError("SECRET_KEY must be set to a unique random value in production.")
+INTERNAL_SECRET = os.getenv("INTERNAL_SECRET", "" if _ENV == "production" else SECRET_KEY).strip()
+if _ENV == "production" and not INTERNAL_SECRET:
+    raise RuntimeError("INTERNAL_SECRET must be set in production.")
 ALGORITHM  = os.getenv("ALGORITHM", "HS256")
 ISSUER     = os.getenv("JWT_ISSUER", "lifeflow-auth")
 AUDIENCE   = os.getenv("JWT_AUDIENCE", "lifeflow-app")
